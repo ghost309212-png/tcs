@@ -1,0 +1,875 @@
+if _G.veavarstop then _G.veavarstop() end
+
+local plrs = cloneref(game:GetService("Players"))
+local rs = cloneref(game:GetService("RunService"))
+local ws = cloneref(game:GetService("Workspace"))
+local rep = cloneref(game:GetService("ReplicatedStorage"))
+local hs = cloneref(game:GetService("HttpService"))
+local uis = cloneref(game:GetService("UserInputService"))
+
+local lp = plrs.LocalPlayer
+local up, flat = Vector3.yAxis, Vector3.new(1, 0, 1)
+
+local cfg = {
+	goalLine = true,
+	showYellowLines = true,
+	autoRecordGoal = true,
+	autoReplayOnGoal = false,
+	bufferSeconds = 8,
+	replaySpeed = 0.5,
+	freecamReplay = false,
+}
+
+local cons, bls = {}, {}
+local chr, hrp, hum, ico
+local near, isb, owner
+
+local function oops(e)
+	warn("var error: " .. string.gsub(tostring(e), "^.-:%d+: ", ""))
+end
+
+local function rnd()
+	return string.lower(string.sub((string.gsub(hs:GenerateGUID(false), "-", "")), 1, math.random(6, 12)))
+end
+
+-- Ícone opcional (mesma base)
+do
+	local f = "veaicon.png"
+	if isfile and writefile and getcustomasset then
+		if not isfile(f) then
+			local ok, res = pcall(game.HttpGet, game, "https://files.catbox.moe/rzclsk.png")
+			if ok then writefile(f, res) else oops(res) end
+		end
+		if isfile(f) then
+			pcall(function() ico = getcustomasset(f) end)
+		end
+	end
+end
+
+-- Detecção real da bola TPS (ignorando bolas falsas/armadilhas)
+do
+	local tsz, traps = Vector3.new(2.5, 2.5, 2.5), {}
+	local gid = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
+
+	local function fake(o)
+		for k in pairs(traps) do
+			if o:GetAttribute(k) ~= nil then return true end
+		end
+		return false
+	end
+
+	isb = function(o)
+		return o and o.Parent ~= nil and o.Size == tsz and not o.Anchored and o:FindFirstChild("Owner") ~= nil and not fake(o)
+	end
+
+	local function addb(o)
+		if o.Name ~= "TPS" or not o:IsA("BasePart") then return end
+		for k, v in pairs(o:GetAttributes()) do
+			if type(v) == "string" and string.match(k, gid) and string.match(v, gid) then
+				traps[k] = true
+			end
+		end
+		bls[o] = true
+	end
+
+	local function watch(o)
+		addb(o)
+		if not (o:IsA("Folder") or o:IsA("Model")) or o:FindFirstChildOfClass("Humanoid") then return end
+		for _, c in ipairs(o:GetChildren()) do addb(c) end
+		cons[#cons + 1] = o.ChildAdded:Connect(addb)
+	end
+
+	for _, o in ipairs(ws:GetChildren()) do watch(o) end
+	cons[#cons + 1] = ws.ChildAdded:Connect(watch)
+
+	local nat, nb = 0, nil
+	near = function()
+		local now = os.clock()
+		if nb and now - nat < 0.08 and nb.Parent and not nb.Anchored then return nb end
+		nb, nat = nil, now
+		local refPos = hrp and hrp.Position or (ws.CurrentCamera and ws.CurrentCamera.CFrame.Position) or Vector3.zero
+		local best = math.huge
+		for b in pairs(bls) do
+			if not b.Parent then
+				bls[b] = nil
+			elseif isb(b) then
+				local d = (b.Position - refPos).Magnitude
+				if d < best then nb, best = b, d end
+			end
+		end
+		return nb
+	end
+
+	owner = function(b)
+		local o = b and b:FindFirstChild("Owner")
+		return o and o.Value
+	end
+end
+
+-- ==========================================
+-- DETECTOR DE LINHA DE GOL (HOME & AWAY)
+-- ==========================================
+local gl = {}
+do
+	local at, done, list, map = -9, false, nil, nil
+	local op, rp = OverlapParams.new(), RaycastParams.new()
+	op.FilterType, op.MaxParts = Enum.RaycastFilterType.Exclude, 300
+	rp.FilterType, rp.RespectCanCollide = Enum.RaycastFilterType.Exclude, true
+
+	local visuals = {}
+
+	local function clearVisuals()
+		for _, v in ipairs(visuals) do
+			if v and v.Parent then v:Destroy() end
+		end
+		table.clear(visuals)
+	end
+
+	local function aabb(p)
+		local cf, s = p.CFrame, p.Size
+		local r, u, l = cf.RightVector, cf.UpVector, cf.LookVector
+		local e = Vector3.new(
+			math.abs(r.X * s.X) + math.abs(u.X * s.Y) + math.abs(l.X * s.Z),
+			math.abs(r.Y * s.X) + math.abs(u.Y * s.Y) + math.abs(l.Y * s.Z),
+			math.abs(r.Z * s.X) + math.abs(u.Z * s.Y) + math.abs(l.Z * s.Z)
+		) / 2
+		return p.Position - e, p.Position + e
+	end
+
+	local function net(m, stad, anc, ap)
+		local lo, hi
+		for _, p in ipairs(ws:GetPartBoundsInBox(CFrame.new(ap), Vector3.one * 50, op)) do
+			if p == anc or not p.CanCollide or p.Name == "TPS" or (p.Position - ap).Magnitude > 25 then continue end
+			if not (p:IsDescendantOf(m) or stad and p:IsDescendantOf(stad)) then continue end
+			local l, h = aabb(p)
+			local e = h - l
+			if e.X > 60 or e.Y > 60 or e.Z > 60 then continue end
+			lo, hi = lo and lo:Min(l) or l, hi and hi:Max(h) or h
+		end
+		return lo, hi
+	end
+
+	local function mouth(label, lo, hi, mid, skip)
+		local c = (lo + hi) / 2
+		local n, line, hw
+		if math.abs(mid.X - c.X) > math.abs(mid.Z - c.Z) then
+			local s = c.X > mid.X and 1 or -1
+			n, line, hw = Vector3.new(s, 0, 0), Vector3.new(s > 0 and lo.X or hi.X, lo.Y, c.Z), (hi.Z - lo.Z) / 2
+		else
+			local s = c.Z > mid.Z and 1 or -1
+			n, line, hw = Vector3.new(0, 0, s), Vector3.new(c.X, lo.Y, s > 0 and lo.Z or hi.Z), (hi.X - lo.X) / 2
+		end
+		rp.FilterDescendantsInstances = skip
+		local hit = ws:Raycast(line - n * 4 + Vector3.new(0, 12, 0), Vector3.new(0, -30, 0), rp)
+		local flr = hit and hit.Position.Y or lo.Y
+
+		-- Cria a linha amarela no chão e o plano discreto da linha do gol
+		local linePart = Instance.new("Part")
+		linePart.Name = rnd()
+		linePart.Anchored = true
+		linePart.CanCollide = false
+		linePart.CanTouch = false
+		linePart.CanQuery = false
+		linePart.CastShadow = false
+		linePart.Material = Enum.Material.Neon
+		linePart.Color = Color3.fromRGB(255, 215, 0) -- Amarelo
+		linePart.Transparency = 0.15
+		linePart.Size = Vector3.new(0.28, 0.14, hw * 2)
+		linePart.CFrame = CFrame.lookAt(Vector3.new(line.X, flr + 0.08, line.Z), Vector3.new(line.X, flr + 0.08, line.Z) + n) * CFrame.Angles(0, math.pi / 2, 0)
+		linePart.Parent = cfg.showYellowLines and ws.CurrentCamera or nil
+		visuals[#visuals + 1] = linePart
+
+		local planePart = Instance.new("Part")
+		planePart.Name = rnd()
+		planePart.Anchored = true
+		planePart.CanCollide = false
+		planePart.CanTouch = false
+		planePart.CanQuery = false
+		planePart.CastShadow = false
+		planePart.Material = Enum.Material.ForceField
+		planePart.Color = Color3.fromRGB(255, 215, 0)
+		planePart.Transparency = 0.86
+		local gh = math.max(4, hi.Y - flr)
+		planePart.Size = Vector3.new(0.08, gh, hw * 2)
+		planePart.CFrame = CFrame.lookAt(Vector3.new(line.X, flr + gh / 2, line.Z), Vector3.new(line.X, flr + gh / 2, line.Z) + n) * CFrame.Angles(0, math.pi / 2, 0)
+		planePart.Parent = cfg.showYellowLines and ws.CurrentCamera or nil
+		visuals[#visuals + 1] = planePart
+
+		return {
+			label = label, -- "Home" ou "Away"
+			c = line,
+			n = n, -- normal apontando pra dentro do gol
+			r = n:Cross(up),
+			hw = hw,
+			top = hi.Y,
+			floor = flr,
+			depth = math.max(6, math.abs((hi - lo):Dot(n))),
+			linePart = linePart,
+			planePart = planePart,
+			flashUntil = 0,
+		}
+	end
+local function piv(o)
+		return o:IsA("Model") and o:GetPivot().Position or o.Position
+	end
+
+	local function build()
+		clearVisuals()
+		local m = cmap()
+		map, list, done = m, nil, false
+		if not m then return end
+		local a, b = m:FindFirstChild("Goal1"), m:FindFirstChild("Goal2")
+		if not (a and b) then a, b = m:FindFirstChild("Team1"), m:FindFirstChild("Team2") end
+		if not (a and b) then return end
+		local skip = { ws.CurrentCamera, ws:FindFirstChild("WorkspaceCharacters") }
+		op.FilterDescendantsInstances = skip
+		local stad = ws:FindFirstChild("WorkspaceStadiumFolder")
+		local pa, pb = piv(a), piv(b)
+		local alo, ahi = net(m, stad, a, pa)
+		local blo, bhi = net(m, stad, b, pb)
+		if not (alo and blo) then return end
+		local mid = (pa + pb) / 2
+		list = {
+			mouth("Home", alo, ahi, mid, skip),
+			mouth("Away", blo, bhi, mid, skip),
+		}
+		done = true
+	end
+
+	function gl.syncVisuals()
+		if not list then return end
+		local now = os.clock()
+		for _, g in ipairs(list) do
+			local isGoalFlash = now < g.flashUntil
+			local col = isGoalFlash and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(255, 215, 0)
+			if g.linePart then
+				g.linePart.Color = col
+				g.linePart.Parent = cfg.showYellowLines and ws.CurrentCamera or nil
+			end
+			if g.planePart then
+				g.planePart.Color = col
+				g.planePart.Parent = cfg.showYellowLines and ws.CurrentCamera or nil
+			end
+		end
+	end
+
+	function gl.flashGoal(g)
+		if not g then return end
+		g.flashUntil = os.clock() + 3.0
+		gl.syncVisuals()
+	end
+
+	function gl.check(b)
+		local now = os.clock()
+		if now - at > 2 then
+			at = now
+			if not done or cmap() ~= map then build() end
+		end
+		gl.syncVisuals()
+		if not (list and b and cfg.goalLine) then return nil end
+
+		local pos = b.Position
+		local radius = (b.Size.X * 0.5) -- ~1.25 studs: precisa entrar 100% da bola
+
+		for _, g in ipairs(list) do
+			local rel = pos - Vector3.new(g.c.X, pos.Y, g.c.Z)
+			local intoGoal = rel:Dot(g.n) -- positivo = passou da linha pra dentro do gol
+			local sideOffset = math.abs(rel:Dot(g.r))
+
+			if sideOffset <= (g.hw - 0.15)
+				and pos.Y >= (g.floor - 0.5)
+				and pos.Y <= (g.top - radius * 0.4)
+				and intoGoal >= radius
+				and intoGoal <= (g.depth + 3.0)
+			then
+				return g
+			end
+		end
+		return nil
+	end
+
+	function gl.destroy()
+		clearVisuals()
+		list = nil
+	end
+end
+
+-- ==========================================
+-- NOTIFICAÇÃO NA TELA COM BOTÃO DE FECHAR
+-- ==========================================
+local banner = {}
+do
+	local sg, card, titleLbl, subLbl, closeBtn
+
+	local function ensureGui()
+		if sg and sg.Parent then return end
+		sg = Instance.new("ScreenGui")
+		sg.Name = rnd()
+		sg.ResetOnSpawn = false
+		sg.DisplayOrder = 50
+		sg.Parent = (gethui and gethui()) or lp:FindFirstChildOfClass("PlayerGui")
+
+		card = Instance.new("Frame")
+		card.Size = UDim2.fromOffset(320, 96)
+		card.Position = UDim2.new(0.5, -160, 0.06, 0)
+		card.BackgroundColor3 = Color3.fromRGB(14, 18, 24)
+		card.BorderSizePixel = 0
+		card.Visible = false
+		card.Parent = sg
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 12)
+		corner.Parent = card
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(34, 197, 94)
+		stroke.Thickness = 1.6
+		stroke.Parent = card
+
+		titleLbl = Instance.new("TextLabel")
+		titleLbl.Size = UDim2.new(1, -24, 0, 26)
+		titleLbl.Position = UDim2.fromOffset(12, 8)
+		titleLbl.BackgroundTransparency = 1
+		titleLbl.Font = Enum.Font.GothamBold
+		titleLbl.TextSize = 16
+		titleLbl.TextColor3 = Color3.fromRGB(74, 222, 128)
+		titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+		titleLbl.Text = "GOL CONFIRMADO"
+		titleLbl.Parent = card
+
+		subLbl = Instance.new("TextLabel")
+		subLbl.Size = UDim2.new(1, -24, 0, 20)
+		subLbl.Position = UDim2.fromOffset(12, 34)
+		subLbl.BackgroundTransparency = 1
+		subLbl.Font = Enum.Font.Gotham
+		subLbl.TextSize = 12
+		subLbl.TextColor3 = Color3.fromRGB(203, 213, 225)
+		subLbl.TextXAlignment = Enum.TextXAlignment.Left
+		subLbl.Text = ""
+		subLbl.Parent = card
+
+		closeBtn = Instance.new("TextButton")
+		closeBtn.Size = UDim2.new(1, -24, 0, 28)
+		closeBtn.Position = UDim2.fromOffset(12, 60)
+		closeBtn.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
+		closeBtn.BorderSizePixel = 0
+		closeBtn.Font = Enum.Font.GothamBold
+		closeBtn.TextSize = 12
+		closeBtn.TextColor3 = Color3.fromRGB(248, 250, 252)
+		closeBtn.Text = "Tirar Notificação"
+		closeBtn.Parent = card
+
+		local btnCorner = Instance.new("UICorner")
+		btnCorner.CornerRadius = UDim.new(0, 8)
+		btnCorner.Parent = closeBtn
+
+		closeBtn.MouseButton1Click:Connect(function()
+			card.Visible = false
+		end)
+	end
+
+	function banner.show(titleText, subText)
+		ensureGui()
+		titleLbl.Text = titleText
+		subLbl.Text = subText
+		card.Visible = true
+	end
+
+	function banner.hide()
+		if card then card.Visible = false end
+	end
+
+	function banner.destroy()
+		if sg then sg:Destroy() end
+		sg, card = nil, nil
+	end
+end
+
+-- ==========================================
+-- SISTEMA DE GRAVAÇÃO DE MOMENTO & REPLAY
+-- ==========================================
+local varReplay = {}
+do
+	local buffer = {}
+	local clips = {} -- lista de momentos gravados: { name, frames, goalSide }
+	local selectedClipIndex = nil
+	local isPlaying = false
+	local playConn = nil
+	local ghostBall = nil
+	local ghostPlayers = {}
+	local lastSample = 0
+	local homeCount, awayCount, momentCount = 0, 0, 0
+	local onClipsUpdated = nil
+
+	-- Câmera livre no replay
+	local camYaw, camPitch, camPos = 0, 0, Vector3.zero
+	local oldCamType, oldCamSubject
+
+	local function destroyGhosts()
+		if ghostBall then
+			ghostBall:Destroy()
+			ghostBall = nil
+		end
+		for _, p in pairs(ghostPlayers) do
+			if p and p.Parent then p:Destroy() end
+		end
+		table.clear(ghostPlayers)
+	end
+
+	local function restoreCamera()
+		local cam = ws.CurrentCamera
+		if cam and oldCamType then
+			cam.CameraType = oldCamType
+			if oldCamSubject then cam.CameraSubject = oldCamSubject end
+		end
+		oldCamType, oldCamSubject = nil, nil
+	end
+function varReplay.stop()
+		isPlaying = false
+		if playConn then
+			playConn:Disconnect()
+			playConn = nil
+		end
+		destroyGhosts()
+		restoreCamera()
+	end
+
+	function varReplay.sample(now, b)
+		if isPlaying then return end
+		if now - lastSample < (1 / 30) then return end -- 30 FPS no buffer
+		lastSample = now
+
+		local pList = {}
+		for _, plr in ipairs(plrs:GetPlayers()) do
+			local c = plr.Character
+			local root = c and c:FindFirstChild("HumanoidRootPart")
+			if root then
+				pList[plr.Name] = {
+					cf = root.CFrame,
+					color = (plr.Team and plr.Team.TeamColor.Color) or Color3.fromRGB(148, 163, 184),
+				}
+			end
+		end
+
+		buffer[#buffer + 1] = {
+			t = now,
+			ballCF = b and b.CFrame or nil,
+			players = pList,
+		}
+
+		local cutoff = now - cfg.bufferSeconds
+		while #buffer > 2 and buffer[1].t < cutoff do
+			table.remove(buffer, 1)
+		end
+	end
+
+	local function cloneBuffer()
+		local out = {}
+		for i, f in ipairs(buffer) do
+			local pCopy = {}
+			for k, v in pairs(f.players) do
+				pCopy[k] = { cf = v.cf, color = v.color }
+			end
+			out[i] = {
+				t = f.t,
+				ballCF = f.ballCF,
+				players = pCopy,
+			}
+		end
+		return out
+	end
+
+	function varReplay.recordClip(kind, goalSide)
+		local frames = cloneBuffer()
+		if #frames < 2 then return nil end
+
+		local label
+		if kind == "goal" then
+			if goalSide == "Home" then
+				homeCount += 1
+				label = "Gol Home " .. tostring(homeCount)
+			else
+				awayCount += 1
+				label = "Gol Away " .. tostring(awayCount)
+			end
+		else
+			momentCount += 1
+			label = "Momento " .. tostring(momentCount)
+		end
+
+		table.insert(clips, 1, {
+			name = label,
+			frames = frames,
+			goalSide = goalSide,
+		})
+
+		-- Mantém os últimos 8 momentos salvos para não pesar memória
+		while #clips > 8 do
+			table.remove(clips)
+		end
+
+		selectedClipIndex = 1
+		if onClipsUpdated then onClipsUpdated(clips, selectedClipIndex) end
+		return clips[1]
+	end
+
+	function varReplay.getClips()
+		return clips
+	end
+
+	function varReplay.selectClip(idx)
+		if clips[idx] then
+			selectedClipIndex = idx
+		end
+	end
+
+	function varReplay.play(idx)
+		local targetIdx = idx or selectedClipIndex or 1
+		local clip = clips[targetIdx]
+		if not clip or #clip.frames < 2 then return false end
+
+		varReplay.stop()
+		selectedClipIndex = targetIdx
+		isPlaying = true
+
+		-- Bola fantasma do replay
+		ghostBall = Instance.new("Part")
+		ghostBall.Name = rnd()
+		ghostBall.Shape = Enum.PartType.Ball
+		ghostBall.Size = Vector3.new(2.5, 2.5, 2.5)
+		ghostBall.Material = Enum.Material.Neon
+		ghostBall.Color = Color3.fromRGB(56, 189, 248)
+		ghostBall.Transparency = 0.15
+		ghostBall.Anchored = true
+		ghostBall.CanCollide = false
+		ghostBall.CanTouch = false
+		ghostBall.CanQuery = false
+		ghostBall.Parent = ws.CurrentCamera
+
+		local cam = ws.CurrentCamera
+		if cam then
+			oldCamType = cam.CameraType
+			oldCamSubject = cam.CameraSubject
+			if cfg.freecamReplay then
+				cam.CameraType = Enum.CameraType.Scriptable
+				camPos = cam.CFrame.Position
+				local _, y, _ = cam.CFrame:ToOrientation()
+				camYaw = y
+				camPitch = -0.25
+			end
+		end
+
+		local frames = clip.frames
+		local tStartClip = frames[1].t
+		local tEndClip = frames[#frames].t
+		local totalDur = math.max(0.2, tEndClip - tStartClip)
+		local elapsed = 0
+
+		playConn = rs.RenderStepped:Connect(function(dt)
+			if not isPlaying then return end
+			elapsed += dt * cfg.replaySpeed
+			if elapsed > totalDur then
+				elapsed = 0 -- Loop contínuo do replay até parar
+			end
+
+			local targetT = tStartClip + elapsed
+			local frame = frames[#frames]
+			for i = 1, #frames do
+				if frames[i].t >= targetT then
+					frame = frames[i]
+					break
+				end
+			end
+
+			if frame.ballCF and ghostBall then
+				ghostBall.CFrame = frame.ballCF
+				ghostBall.Parent = ws.CurrentCamera
+			elseif ghostBall then
+				ghostBall.Parent = nil
+			end
+
+			-- Atualiza posição dos jogadores fantasmas do lance
+			for name, pData in pairs(frame.players) do
+				local gp = ghostPlayers[name]
+				if not gp then
+					gp = Instance.new("Part")
+					gp.Name = rnd()
+					gp.Size = Vector3.new(2.2, 5.2, 1.4)
+					gp.Material = Enum.Material.ForceField
+					gp.Transparency = 0.35
+					gp.Anchored = true
+					gp.CanCollide = false
+					gp.CanTouch = false
+					gp.CanQuery = false
+					gp.Parent = ws.CurrentCamera
+					ghostPlayers[name] = gp
+				end
+				gp.Color = pData.color
+				gp.CFrame = pData.cf
+			end
+
+			-- Câmera no replay
+			local c = ws.CurrentCamera
+			if c then
+				if cfg.freecamReplay then
+					c.CameraType = Enum.CameraType.Scriptable
+					local move = Vector3.zero
+					if uis:IsKeyDown(Enum.KeyCode.W) then move += c.CFrame.LookVector end
+					if uis:IsKeyDown(Enum.KeyCode.S) then move -= c.CFrame.LookVector end
+					if uis:IsKeyDown(Enum.KeyCode.D) then move += c.CFrame.RightVector end
+					if uis:IsKeyDown(Enum.KeyCode.A) then move -= c.CFrame.RightVector end
+					if uis:IsKeyDown(Enum.KeyCode.E) then move += up end
+					if uis:IsKeyDown(Enum.KeyCode.Q) then move -= up end
+					if move.Magnitude > 0 then
+						camPos += move.Unit * (42 * dt)
+					end
+					if frame.ballCF then
+						c.CFrame = CFrame.lookAt(camPos, frame.ballCF.Position)
+					end
+				elseif frame.ballCF then
+					c.CameraType = Enum.CameraType.Scriptable
+					local bPos = frame.ballCF.Position
+					c.CFrame = CFrame.lookAt(bPos + Vector3.new(0, 14, 22), bPos)
+				end
+			end
+		end)
+return true
+	end
+
+	function varReplay.setUpdateCallback(fn)
+		onClipsUpdated = fn
+	end
+
+	function varReplay.clearAll()
+		varReplay.stop()
+		table.clear(clips)
+		selectedClipIndex = nil
+		homeCount, awayCount, momentCount = 0, 0, 0
+		if onClipsUpdated then onClipsUpdated(clips, nil) end
+	end
+end
+
+-- ==========================================
+-- LOOP PRINCIPAL DE MONITORAMENTO DO GOL
+-- ==========================================
+local lastGoalTrigger = 0
+local lastGoalBall = nil
+
+do
+	local hb = rs.Heartbeat:Connect(function()
+		xpcall(function()
+			local now = os.clock()
+			local b = near()
+			varReplay.sample(now, b)
+
+			local hitGoal = gl.check(b)
+			if hitGoal then
+				-- Evita disparar 50 vezes para o mesmo gol
+				if b ~= lastGoalBall or (now - lastGoalTrigger) > 4.0 then
+					lastGoalBall = b
+					lastGoalTrigger = now
+
+					gl.flashGoal(hitGoal)
+
+					local lastTouch = owner(b)
+					local touchName = lastTouch and lastTouch.Name or "Sem toque"
+					local speed = math.floor(b.AssemblyLinearVelocity.Magnitude)
+
+					banner.show(
+						"BOLA ENTROU — GOL " .. string.upper(hitGoal.label),
+						"Último toque: " .. touchName .. " | Vel: " .. tostring(speed)
+					)
+
+					local savedClip = nil
+					if cfg.autoRecordGoal then
+						savedClip = varReplay.recordClip("goal", hitGoal.label)
+					end
+
+					if cfg.autoReplayOnGoal then
+						if not savedClip then
+							savedClip = varReplay.recordClip("goal", hitGoal.label)
+						end
+						if savedClip then
+							varReplay.play(1)
+						end
+					end
+				end
+			end
+		end, oops)
+	end)
+	cons[#cons + 1] = hb
+end
+
+-- Bind de personagem
+do
+	local function bind(c)
+		c = c or lp.Character
+		if not c then return end
+		chr = c
+		hum = c:WaitForChild("Humanoid", 5)
+		hrp = c:WaitForChild("HumanoidRootPart", 5)
+	end
+	if lp.Character then task.spawn(bind, lp.Character) end
+	cons[#cons + 1] = lp.CharacterAdded:Connect(bind)
+end
+
+-- ==========================================
+-- INTERFACE WINDUI (ABAS: LINHA DE GOL & REPLAY)
+-- ==========================================
+local wui, win
+do
+	local vp = ws.CurrentCamera.ViewportSize
+	local sz = UDim2.fromOffset(math.min(580, vp.X * 0.9), math.min(440, vp.Y * 0.85))
+	wui = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+	win = wui:CreateWindow({
+		Title = "TCS VAR",
+		Icon = ico,
+		Folder = "tcs_var",
+		Size = sz,
+		Theme = "Dark",
+		ToggleKey = Enum.KeyCode.K,
+	})
+end
+
+do
+	local sec = win:Section({ Title = "VAR System", Opened = true })
+
+	-- ABA 1: LINHA DE GOL (HOME & AWAY)
+	local tabGoal = sec:Tab({ Title = "Linha de Gol", Icon = "lucide:shield-check" })
+
+	tabGoal:Toggle({
+		Title = "Detectar Linha de Gol (Home & Away)",
+		Flag = "var_goal_on",
+		Value = cfg.goalLine,
+		Callback = function(v)
+			cfg.goalLine = v
+		end,
+	})
+
+	tabGoal:Toggle({
+		Title = "Marcar Linhas Amarelas no Campo",
+		Flag = "var_yellow_lines",
+		Value = cfg.showYellowLines,
+		Callback = function(v)
+			cfg.showYellowLines = v
+			gl.syncVisuals()
+		end,
+	})
+
+	tabGoal:Button({
+		Title = "Tirar Notificação de Gol da Tela",
+		Callback = function()
+			banner.hide()
+		end,
+	})
+
+	-- ABA 2: GRAVAR MOMENTO & REPLAY
+	local tabRep = sec:Tab({ Title = "Replay & Lances", Icon = "lucide:video" })
+
+	tabRep:Toggle({
+		Title = "Auto Gravar Gol (salva Gol Home 1, Gol Away 1...)",
+		Flag = "var_auto_rec",
+		Value = cfg.autoRecordGoal,
+		Callback = function(v)
+			cfg.autoRecordGoal = v
+		end,
+	})
+
+	tabRep:Toggle({
+		Title = "Auto Replay na Hora do Gol",
+		Flag = "var_auto_rep",
+		Value = cfg.autoReplayOnGoal,
+		Callback = function(v)
+			cfg.autoReplayOnGoal = v
+		end,
+	})
+
+	tabRep:Slider({
+		Title = "Velocidade do Replay (Slow-Mo)",
+		Flag = "var_rep_speed",
+		Value = { Min = 0.2, Max = 1.5, Default = cfg.replaySpeed },
+		Step = 0.05,
+		Callback = function(v)
+			cfg.replaySpeed = v
+		end,
+	})
+
+	tabRep:Toggle({
+		Title = "Câmera Livre no Replay (WASD + Q/E)",
+		Flag = "var_freecam",
+		Value = cfg.freecamReplay,
+		Callback = function(v)
+			cfg.freecamReplay = v
+		end,
+	})
+
+	tabRep:Button({
+		Title = "Gravar Momento Agora",
+		Callback = function()
+			varReplay.recordClip("manual", nil)
+		end,
+	})
+
+	tabRep:Button({
+		Title = "Iniciar / Reproduzir Replay",
+		Callback = function()
+			varReplay.play()
+		end,
+	})
+
+	tabRep:Button({
+		Title = "Parar Replay e Voltar Câmera",
+		Callback = function()
+			varReplay.stop()
+		end,
+	})
+
+	-- Lista dinâmica de lances abaixo do botão de replay (Gol Home 1, Gol Away 1, etc.)
+	local clipDropdown = tabRep:Dropdown({
+		Title = "Lances Salvos (selecionar para Replay)",
+		Values = { "Nenhum lance gravado" },
+		Value = "Nenhum lance gravado",
+		Callback = function(val)
+			local all = varReplay.getClips()
+			for idx, item in ipairs(all) do
+				if item.name == val then
+					varReplay.selectClip(idx)
+					varReplay.play(idx)
+					break
+				end
+			end
+		end,
+	})
+
+	tabRep:Button({
+		Title = "Limpar Lista de Lances",
+		Callback = function()
+			varReplay.clearAll()
+		end,
+	})
+
+	varReplay.setUpdateCallback(function(allClips, selIdx)
+		if #allClips == 0 then
+			clipDropdown:Refresh({ "Nenhum lance gravado" }, "Nenhum lance gravado")
+			return
+		end
+		local names = {}
+		for i, c in ipairs(allClips) do
+			names[i] = c.name
+		end
+		local current = names[selIdx or 1] or names[1]
+		clipDropdown:Refresh(names, current)
+	end)
+end
+
+_G.veavarstop = function()
+	_G.veavarstop = nil
+	varReplay.stop()
+	gl.destroy()
+	banner.destroy()
+	for _, c in ipairs(cons) do
+		c:Disconnect()
+	end
+	table.clear(cons)
+	if win then win:Destroy() end
+end
